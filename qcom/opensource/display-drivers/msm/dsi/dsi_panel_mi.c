@@ -203,6 +203,38 @@ static void dsi_panel_mi_parse_vdc(struct dsi_panel *panel)
 	mi->vdc_update_count = count;
 }
 
+/*
+ * The flat mode commands are part of the timing nodes, which are parsed
+ * after the disp_param node is created, so look for them here.
+ */
+static void dsi_panel_mi_parse_flat(struct dsi_panel *panel)
+{
+	struct dsi_parser_utils *utils = &panel->utils;
+	struct dsi_panel_mi *mi = &panel->mi;
+	struct device_node *timings, *child;
+
+	timings = utils->get_child_by_name(utils->data,
+			"qcom,mdss-dsi-display-timings");
+	if (!timings)
+		return;
+
+	dsi_for_each_child_node(timings, child)
+		if (utils->get_property(child,
+				"mi,mdss-dsi-flat-mode-on-command", NULL))
+			mi->flat = true;
+
+	mi->flat_update = utils->read_bool(utils->data, "mi,flat-update-flag");
+}
+
+void dsi_panel_mi_parse_mode(struct dsi_display_mode_priv_info *priv_info,
+		struct dsi_parser_utils *utils)
+{
+	priv_info->mi_flat_gamma_valid = !utils->read_u32_array(utils->data,
+			"mi,mdss-flat-status-control-gamma-cfg",
+			priv_info->mi_flat_gamma,
+			ARRAY_SIZE(priv_info->mi_flat_gamma));
+}
+
 void dsi_panel_mi_parse(struct dsi_panel *panel)
 {
 	struct dsi_parser_utils *utils = &panel->utils;
@@ -242,6 +274,7 @@ void dsi_panel_mi_parse(struct dsi_panel *panel)
 	dsi_panel_mi_parse_lhbm(panel);
 	dsi_panel_mi_parse_esd(panel);
 	dsi_panel_mi_parse_vdc(panel);
+	dsi_panel_mi_parse_flat(panel);
 
 	mi->underflow_black = utils->read_bool(utils->data,
 			"mi,underflow-color-black");
@@ -426,6 +459,10 @@ void dsi_panel_mi_reset_state(struct dsi_panel *panel)
 	panel->mi.bl_on = false;
 	if (panel->cur_mode)
 		panel->mi.last_fps = panel->cur_mode->timing.refresh_rate;
+
+	/* Flat mode is set again with the first frame */
+	if (panel->mi.flat_cur)
+		WRITE_ONCE(panel->mi.flat_cur, -1);
 }
 
 bool dsi_panel_mi_has_doze(struct dsi_panel *panel)
@@ -506,6 +543,10 @@ int dsi_panel_mi_set_doze(struct dsi_panel *panel, bool doze)
 				panel->name, target, rc);
 	else if (target == DSI_PANEL_MI_DOZE_OFF)
 		dsi_panel_mi_queue_dimming(panel);
+
+	/* The doze commands can select the gamma without flat mode */
+	if (target != DSI_PANEL_MI_DOZE_OFF && mi->flat_cur)
+		WRITE_ONCE(mi->flat_cur, -1);
 
 	mi->doze_active = target;
 
@@ -842,4 +883,146 @@ void dsi_panel_mi_override_dfps_vfp(struct dsi_panel *panel,
 	for (i = 0; i < mi->dfps_vfp_count; i += 2)
 		if (mode->timing.refresh_rate == mi->dfps_vfp[i])
 			mode->timing.v_front_porch = mi->dfps_vfp[i + 1];
+}
+
+static bool dsi_panel_mi_flat_ready(struct dsi_panel *panel)
+{
+	return panel->panel_initialized && !panel->mi.doze &&
+			panel->cur_mode && panel->cur_mode->priv_info;
+}
+
+/* Flat mode is set on the panel before the next frame */
+void dsi_panel_mi_set_flat(struct dsi_panel *panel, bool on)
+{
+	struct dsi_panel_mi *mi = &panel->mi;
+
+	mutex_lock(&panel->panel_lock);
+	WRITE_ONCE(mi->flat_req, on);
+	/* Read the calibration again after failed reads */
+	if (on && mi->flat_read < 0)
+		WRITE_ONCE(mi->flat_read, 0);
+	mutex_unlock(&panel->panel_lock);
+}
+
+/* Checked without the panel lock before every frame */
+bool dsi_panel_mi_flat_pending(struct dsi_panel *panel)
+{
+	struct dsi_panel_mi *mi = &panel->mi;
+	bool on = READ_ONCE(mi->flat_req);
+
+	if (!mi->flat)
+		return false;
+
+	if (on && mi->flat_update &&
+	    READ_ONCE(mi->flat_read) <= -DSI_PANEL_MI_FLAT_READ_TRIES)
+		return false;
+
+	return READ_ONCE(mi->flat_cur) != on;
+}
+
+/* Called with panel_lock held */
+bool dsi_panel_mi_flat_needs_read(struct dsi_panel *panel)
+{
+	struct dsi_panel_mi *mi = &panel->mi;
+
+	if (!mi->flat_req || !mi->flat_update || mi->flat_read > 0 ||
+	    mi->flat_read <= -DSI_PANEL_MI_FLAT_READ_TRIES ||
+	    !dsi_panel_mi_flat_ready(panel))
+		return false;
+
+	return panel->cur_mode->priv_info->cmd_sets[
+			DSI_CMD_SET_MI_FLAT_READ_PRE].count;
+}
+
+/*
+ * Called with panel_lock held. Sends the flat mode commands of the current
+ * timing and returns 1 if the second part has to follow after the next vblank.
+ */
+int dsi_panel_mi_flat_apply(struct dsi_panel *panel)
+{
+	struct dsi_panel_mi *mi = &panel->mi;
+	struct dsi_panel_cmd_set *sets, *set;
+	enum dsi_cmd_set_type type, pre, sec;
+	bool on = mi->flat_req;
+	const u8 *data;
+	int i, rc;
+
+	if (!mi->flat || mi->flat_cur == on || !dsi_panel_mi_flat_ready(panel))
+		return 0;
+
+	sets = panel->cur_mode->priv_info->cmd_sets;
+	type = on ? DSI_CMD_SET_MI_FLAT_MODE_ON : DSI_CMD_SET_MI_FLAT_MODE_OFF;
+	pre = on ? DSI_CMD_SET_MI_FLAT_READ_PRE :
+			DSI_CMD_SET_MI_FLAT_OFF_READ_PRE;
+	sec = on ? DSI_CMD_SET_MI_FLAT_MODE_SEC_ON :
+			DSI_CMD_SET_MI_FLAT_MODE_SEC_OFF;
+	data = on ? mi->flat_on_data : mi->flat_off_data;
+	set = &sets[type];
+	if (!set->count)
+		return 0;
+
+	/* The commands carry a calibration read from the panel */
+	if (mi->flat_update && sets[pre].count) {
+		if (mi->flat_read <= 0) {
+			/* Without it flat mode was never turned on */
+			if (!on)
+				WRITE_ONCE(mi->flat_cur, 0);
+			return 0;
+		}
+
+		for (i = 0; i < set->update_count; i++)
+			if (set->updates[i].len == sizeof(mi->flat_on_data))
+				dsi_panel_mi_update_cmd_set(panel, type,
+						set->updates[i].reg, data,
+						sizeof(mi->flat_on_data));
+	}
+
+	rc = dsi_panel_tx_cmd_set(panel, type);
+	WRITE_ONCE(mi->flat_cur, on);
+	if (rc) {
+		DSI_ERR("[%s] failed to set flat mode %d, rc=%d\n",
+				panel->name, on, rc);
+		return 0;
+	}
+
+	return sets[sec].count ? 1 : 0;
+}
+
+/* Called with panel_lock held, after the vblank following the first part */
+void dsi_panel_mi_flat_apply_sec(struct dsi_panel *panel)
+{
+	if (!dsi_panel_mi_flat_ready(panel))
+		return;
+
+	if (dsi_panel_tx_cmd_set(panel, panel->mi.flat_cur == 1 ?
+			DSI_CMD_SET_MI_FLAT_MODE_SEC_ON :
+			DSI_CMD_SET_MI_FLAT_MODE_SEC_OFF))
+		DSI_ERR("[%s] failed to finish flat mode\n", panel->name);
+}
+
+/*
+ * Called with panel_lock held. The timing switch commands select the gamma of
+ * the new refresh rate, which is a different one in flat mode.
+ */
+void dsi_panel_mi_flat_timing_switch(struct dsi_panel *panel,
+		enum dsi_cmd_set_type type)
+{
+	struct dsi_display_mode_priv_info *priv_info;
+	struct dsi_panel_cmd_set *set;
+	u8 gamma;
+	int i;
+
+	if (!panel->mi.flat || !panel->cur_mode || !panel->cur_mode->priv_info)
+		return;
+
+	priv_info = panel->cur_mode->priv_info;
+	if (!priv_info->mi_flat_gamma_valid)
+		return;
+
+	gamma = (u8)priv_info->mi_flat_gamma[panel->mi.flat_cur == 1 ? 0 : 1];
+	set = &priv_info->cmd_sets[type];
+	for (i = 0; i < set->update_count; i++)
+		if (set->updates[i].len == 1)
+			dsi_panel_mi_update_cmd_set(panel, type,
+					set->updates[i].reg, &gamma, 1);
 }

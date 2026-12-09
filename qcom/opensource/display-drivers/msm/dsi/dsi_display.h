@@ -711,6 +711,16 @@ int dsi_display_cmd_receive(void *display, const char *cmd_buf,
 			    u32 cmd_buf_len, u8 *recv_buf, u32 recv_buf_len, ktime_t *ts);
 
 /**
+ * dsi_display_cmd_rx_locked() - read from the panel with panel_lock held
+ * @display:            Handle to display, with an initialized panel.
+ * @cmd:                Read command, with the receive buffer set.
+ *
+ * Return: number of bytes read, 0 or a negative error code on failure.
+ */
+int dsi_display_cmd_rx_locked(struct dsi_display *display,
+			      struct dsi_cmd_desc *cmd);
+
+/**
  * dsi_display_soft_reset() - perform a soft reset on DSI controller
  * @display:         Handle to display
  *

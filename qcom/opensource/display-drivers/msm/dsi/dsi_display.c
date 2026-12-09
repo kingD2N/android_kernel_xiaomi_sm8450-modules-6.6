@@ -1061,35 +1061,23 @@ static int dsi_display_ctrl_get_host_init_state(struct dsi_display *dsi_display,
 	return rc;
 }
 
-static int dsi_display_cmd_rx(struct dsi_display *display,
+/* Called with panel_lock held and the panel initialized */
+int dsi_display_cmd_rx_locked(struct dsi_display *display,
 			      struct dsi_cmd_desc *cmd)
 {
-	struct dsi_display_ctrl *m_ctrl = NULL;
-	u32 flags = 0;
+	struct dsi_display_ctrl *m_ctrl;
 	int rc = 0;
 
-	if (!display || !display->panel)
-		return -EINVAL;
-
 	m_ctrl = &display->ctrl[display->cmd_master_idx];
-	if (!m_ctrl || !m_ctrl->ctrl)
+	if (!m_ctrl->ctrl)
 		return -EINVAL;
-
-	/* acquire panel_lock to make sure no commands are in progress */
-	dsi_panel_acquire_panel_lock(display->panel);
-	if (!display->panel->panel_initialized) {
-		DSI_DEBUG("panel not initialized\n");
-		goto release_panel_lock;
-	}
 
 	if (phy_pll_bypass(display))
-		goto release_panel_lock;
-
-	flags = DSI_CTRL_CMD_READ;
+		return 0;
 
 	dsi_display_clk_ctrl(display->dsi_clk_handle, DSI_ALL_CLKS, DSI_CLK_ON);
 	dsi_display_toggle_error_interrupt_status(display, false);
-	cmd->ctrl_flags = flags;
+	cmd->ctrl_flags = DSI_CTRL_CMD_READ;
 	dsi_display_set_cmd_tx_ctrl_flags(display, cmd);
 	rc = dsi_ctrl_transfer_prepare(m_ctrl->ctrl, cmd->ctrl_flags);
 	if (rc) {
@@ -1104,8 +1092,25 @@ static int dsi_display_cmd_rx(struct dsi_display *display,
 enable_error_interrupts:
 	dsi_display_toggle_error_interrupt_status(display, true);
 	dsi_display_clk_ctrl(display->dsi_clk_handle, DSI_ALL_CLKS, DSI_CLK_OFF);
-release_panel_lock:
+	return rc;
+}
+
+static int dsi_display_cmd_rx(struct dsi_display *display,
+			      struct dsi_cmd_desc *cmd)
+{
+	int rc = 0;
+
+	if (!display || !display->panel)
+		return -EINVAL;
+
+	/* acquire panel_lock to make sure no commands are in progress */
+	dsi_panel_acquire_panel_lock(display->panel);
+	if (!display->panel->panel_initialized)
+		DSI_DEBUG("panel not initialized\n");
+	else
+		rc = dsi_display_cmd_rx_locked(display, cmd);
 	dsi_panel_release_panel_lock(display->panel);
+
 	return rc;
 }
 

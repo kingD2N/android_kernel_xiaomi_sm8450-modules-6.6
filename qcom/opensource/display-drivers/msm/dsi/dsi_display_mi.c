@@ -4,8 +4,10 @@
  */
 
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/sched.h>
 #include <linux/sysfs.h>
+#include <video/mipi_display.h>
 
 #include "dsi_display.h"
 #include "dsi_display_mi.h"
@@ -216,6 +218,176 @@ static const struct attribute_group dsi_display_mi_lhbm_group = {
 	.attrs = dsi_display_mi_lhbm_attrs,
 };
 
+/* disp_param feature of the stock driver switching flat mode */
+#define DSI_DISPLAY_MI_FLAT_MODE 6
+
+/* Register returning the flat mode calibration after the read commands */
+#define DSI_DISPLAY_MI_FLAT_REG 0xb8
+
+static int dsi_display_mi_read_reg(struct dsi_display *display, u8 reg,
+		u8 *buf, size_t len)
+{
+	struct dsi_cmd_desc cmd = {
+		.msg = {
+			.type = MIPI_DSI_DCS_READ,
+			.flags = MIPI_DSI_MSG_USE_LPM |
+					MIPI_DSI_MSG_UNICAST_COMMAND,
+			.tx_buf = &reg,
+			.tx_len = 1,
+			.rx_buf = buf,
+			.rx_len = len,
+		},
+		.last_command = true,
+	};
+	int rc;
+
+	rc = dsi_display_cmd_rx_locked(display, &cmd);
+
+	return rc == (int)len ? 0 : -EIO;
+}
+
+/* Called with panel_lock held */
+static void dsi_display_mi_flat_read(struct dsi_display *display)
+{
+	struct dsi_panel *panel = display->panel;
+	struct dsi_panel_mi *mi = &panel->mi;
+	struct dsi_panel_cmd_set *sets = panel->cur_mode->priv_info->cmd_sets;
+	bool read_off = sets[DSI_CMD_SET_MI_FLAT_OFF_READ_PRE].count;
+	u8 on[sizeof(mi->flat_on_data)], off[sizeof(mi->flat_off_data)];
+	int rc;
+
+	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_FLAT_READ_PRE);
+	if (!rc)
+		rc = dsi_display_mi_read_reg(display, DSI_DISPLAY_MI_FLAT_REG,
+				on, sizeof(on));
+	if (!rc && read_off) {
+		rc = dsi_panel_tx_cmd_set(panel,
+				DSI_CMD_SET_MI_FLAT_OFF_READ_PRE);
+		if (!rc)
+			rc = dsi_display_mi_read_reg(display,
+					DSI_DISPLAY_MI_FLAT_REG, off, sizeof(off));
+	}
+
+	if (rc) {
+		WRITE_ONCE(mi->flat_read, mi->flat_read - 1);
+		DSI_ERR("[%s] failed to read the flat mode calibration, rc=%d\n",
+				panel->name, rc);
+		return;
+	}
+
+	memcpy(mi->flat_on_data, on, sizeof(on));
+	if (read_off)
+		memcpy(mi->flat_off_data, off, sizeof(off));
+	WRITE_ONCE(mi->flat_read, 1);
+
+	DSI_INFO("[%s] flat mode calibration %*ph / %*ph\n", panel->name,
+			(int)sizeof(mi->flat_on_data), mi->flat_on_data,
+			(int)sizeof(mi->flat_off_data), mi->flat_off_data);
+}
+
+/*
+ * Called with panel_lock held before a frame kickoff. Returns 1 if the second
+ * part of the flat mode commands has to follow after the next vblank.
+ */
+int dsi_display_mi_flat_apply(struct dsi_display *display)
+{
+	struct dsi_panel *panel = display->panel;
+
+	if (dsi_panel_mi_flat_needs_read(panel))
+		dsi_display_mi_flat_read(display);
+
+	return dsi_panel_mi_flat_apply(panel);
+}
+
+static ssize_t disp_param_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d %d\n", DSI_DISPLAY_MI_FLAT_MODE,
+			READ_ONCE(display->panel->mi.flat_req));
+}
+
+/* Takes "<feature> <value>" like the stock driver, flat mode only */
+static ssize_t disp_param_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+	u32 feature, value;
+
+	if (sscanf(buf, "%u %u", &feature, &value) != 2)
+		return -EINVAL;
+
+	if (feature != DSI_DISPLAY_MI_FLAT_MODE)
+		return -EOPNOTSUPP;
+
+	dsi_panel_mi_set_flat(display->panel, value);
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(disp_param);
+
+static struct attribute *dsi_display_mi_feature_attrs[] = {
+	&dev_attr_disp_param.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(dsi_display_mi_feature);
+
+static const struct class dsi_display_mi_class = {
+	.name = "mi_display",
+};
+
+/* Same nodes as the stock driver: mi_display/disp_feature/disp-DSI-0 */
+static void dsi_display_mi_feature_init(struct dsi_display *display)
+{
+	struct dsi_display_mi *mi = &display->mi;
+	int rc;
+
+	if (!display->panel->mi.flat || strcmp(display->display_type, "primary"))
+		return;
+
+	rc = class_register(&dsi_display_mi_class);
+	if (rc) {
+		DSI_ERR("failed to register the mi_display class, rc=%d\n", rc);
+		return;
+	}
+
+	mi->feature_dev = device_create(&dsi_display_mi_class, NULL, 0, NULL,
+			"disp_feature");
+	if (IS_ERR(mi->feature_dev))
+		goto error;
+
+	mi->disp_dev = device_create_with_groups(&dsi_display_mi_class,
+			mi->feature_dev, 0, display,
+			dsi_display_mi_feature_groups, "disp-DSI-0");
+	if (IS_ERR(mi->disp_dev)) {
+		device_unregister(mi->feature_dev);
+		goto error;
+	}
+
+	return;
+error:
+	DSI_ERR("failed to create the disp_feature nodes\n");
+	mi->feature_dev = NULL;
+	mi->disp_dev = NULL;
+	class_unregister(&dsi_display_mi_class);
+}
+
+static void dsi_display_mi_feature_deinit(struct dsi_display *display)
+{
+	struct dsi_display_mi *mi = &display->mi;
+
+	if (!mi->disp_dev)
+		return;
+
+	device_unregister(mi->disp_dev);
+	device_unregister(mi->feature_dev);
+	class_unregister(&dsi_display_mi_class);
+	mi->disp_dev = NULL;
+	mi->feature_dev = NULL;
+}
+
 void dsi_display_mi_init(struct dsi_display *display)
 {
 	struct dsi_display_mi *mi = &display->mi;
@@ -226,6 +398,8 @@ void dsi_display_mi_init(struct dsi_display *display)
 	if (sysfs_create_group(&display->pdev->dev.kobj,
 			&dsi_display_mi_state_group))
 		DSI_ERR("failed to create state sysfs nodes\n");
+
+	dsi_display_mi_feature_init(display);
 
 	if (!display->panel->mi.lhbm)
 		return;
@@ -251,6 +425,8 @@ void dsi_display_mi_deinit(struct dsi_display *display)
 
 	sysfs_remove_group(&display->pdev->dev.kobj,
 			&dsi_display_mi_state_group);
+
+	dsi_display_mi_feature_deinit(display);
 
 	if (!mi->worker)
 		return;

@@ -16,6 +16,10 @@ struct dsi_panel;
 struct dsi_panel_cmd_set;
 struct dsi_parser_utils;
 struct dsi_display_mode;
+struct dsi_display_mode_priv_info;
+
+/* Reads of the flat mode calibration before giving up */
+#define DSI_PANEL_MI_FLAT_READ_TRIES 3
 
 enum dsi_panel_mi_doze {
 	DSI_PANEL_MI_DOZE_OFF,
@@ -76,6 +80,15 @@ enum dsi_panel_mi_doze {
  * @underflow_black: Show black instead of blue on video mode underflows.
  * @dfps_vfp:     <fps vfp> pairs overriding the dynamic fps front porches.
  * @dfps_vfp_count: Number of u32 in @dfps_vfp.
+ * @flat:         Panel has flat mode commands.
+ * @flat_update:  The flat mode commands take a calibration read from the
+ *                panel (register 0xB8).
+ * @flat_req:     Flat mode requested through disp_param.
+ * @flat_cur:     Flat mode set on the panel: 0 off, 1 on, -1 unknown.
+ * @flat_read:    The calibration was read (1), not yet (0), or the number of
+ *                failed reads (negative).
+ * @flat_on_data: Calibration of the flat mode on commands.
+ * @flat_off_data: Calibration of the flat mode off commands.
  */
 struct dsi_panel_mi {
 	bool hbm_reg53;
@@ -137,9 +150,20 @@ struct dsi_panel_mi {
 	bool underflow_black;
 	u32 dfps_vfp[8];
 	int dfps_vfp_count;
+
+	bool flat;
+	bool flat_update;
+	bool flat_req;
+	int flat_cur;
+	int flat_read;
+	u8 flat_on_data[4];
+	u8 flat_off_data[4];
 };
 
 void dsi_panel_mi_parse(struct dsi_panel *panel);
+
+void dsi_panel_mi_parse_mode(struct dsi_display_mode_priv_info *priv_info,
+		struct dsi_parser_utils *utils);
 
 void dsi_panel_mi_deinit(struct dsi_panel *panel);
 
@@ -177,5 +201,18 @@ void dsi_panel_mi_fps_gamma(struct dsi_panel *panel);
 
 void dsi_panel_mi_override_dfps_vfp(struct dsi_panel *panel,
 		struct dsi_display_mode *mode);
+
+void dsi_panel_mi_set_flat(struct dsi_panel *panel, bool on);
+
+bool dsi_panel_mi_flat_pending(struct dsi_panel *panel);
+
+bool dsi_panel_mi_flat_needs_read(struct dsi_panel *panel);
+
+int dsi_panel_mi_flat_apply(struct dsi_panel *panel);
+
+void dsi_panel_mi_flat_apply_sec(struct dsi_panel *panel);
+
+void dsi_panel_mi_flat_timing_switch(struct dsi_panel *panel,
+		enum dsi_cmd_set_type type);
 
 #endif /* _DSI_PANEL_MI_H_ */

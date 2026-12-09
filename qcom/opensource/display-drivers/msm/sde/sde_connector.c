@@ -1078,6 +1078,26 @@ int sde_connector_update_complete_commit(struct drm_connector *connector,
 	return sde_connector_pre_kickoff(connector, force_update_dsi_clocks);
 }
 
+/*
+ * Flat mode is switched right before a frame like the stock driver does, with
+ * the second part of the commands after the next vblank.
+ */
+static void _sde_connector_mi_flat(struct sde_connector *c_conn)
+{
+	struct dsi_display *display = c_conn->display;
+	struct dsi_panel *panel = display->panel;
+
+	if (!panel || !dsi_panel_mi_flat_pending(panel))
+		return;
+
+	dsi_panel_acquire_panel_lock(panel);
+	if (dsi_display_mi_flat_apply(display) > 0) {
+		sde_encoder_wait_for_event(c_conn->encoder, MSM_ENC_VBLANK);
+		dsi_panel_mi_flat_apply_sec(panel);
+	}
+	dsi_panel_release_panel_lock(panel);
+}
+
 int sde_connector_pre_kickoff(struct drm_connector *connector, bool force_update_dsi_clocks)
 {
 	struct sde_connector *c_conn;
@@ -1122,6 +1142,9 @@ int sde_connector_pre_kickoff(struct drm_connector *connector, bool force_update
 	params.hdr_meta = &c_state->hdr_meta;
 
 	SDE_EVT32_VERBOSE(connector->base.id);
+
+	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI)
+		_sde_connector_mi_flat(c_conn);
 
 	rc = c_conn->ops.pre_kickoff(connector, c_conn->display, &params, force_update_dsi_clocks);
 

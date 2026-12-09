@@ -318,6 +318,12 @@ enum dsi_cmd_set_type {
 	DSI_CMD_SET_MI_FPS_60_GAMMA,
 	DSI_CMD_SET_MI_FPS_90_GAMMA,
 	DSI_CMD_SET_MI_FPS_120_GAMMA,
+	DSI_CMD_SET_MI_FLAT_MODE_ON,
+	DSI_CMD_SET_MI_FLAT_MODE_OFF,
+	DSI_CMD_SET_MI_FLAT_MODE_SEC_ON,
+	DSI_CMD_SET_MI_FLAT_MODE_SEC_OFF,
+	DSI_CMD_SET_MI_FLAT_READ_PRE,
+	DSI_CMD_SET_MI_FLAT_OFF_READ_PRE,
 	DSI_CMD_SET_MAX
 };
 
@@ -681,6 +687,9 @@ struct dsi_host_config {
  * @widebus_support       48 bit wide data bus is supported by hw
  * @allowed_mode_switch: BIT mask to mark allowed mode switches
  * @disable_rsc_solver: Dynamically disable RSC solver for the timing mode.
+ * @mi_flat_gamma: Gamma parameter of the timing switch commands with flat
+ *                 mode on and off (mi,mdss-flat-status-control-gamma-cfg).
+ * @mi_flat_gamma_valid: @mi_flat_gamma is set for the timing mode.
  */
 struct dsi_display_mode_priv_info {
 	struct dsi_panel_cmd_set cmd_sets[DSI_CMD_SET_MAX];
@@ -712,6 +721,9 @@ struct dsi_display_mode_priv_info {
 	bool widebus_support;
 	u32 allowed_mode_switch;
 	bool disable_rsc_solver;
+
+	u32 mi_flat_gamma[2];
+	bool mi_flat_gamma_valid;
 };
 
 /**

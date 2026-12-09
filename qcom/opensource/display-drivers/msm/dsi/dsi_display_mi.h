@@ -10,6 +10,7 @@
 #include <linux/mutex.h>
 #include <linux/types.h>
 
+struct device;
 struct dsi_display;
 
 enum dsi_display_mi_state {
@@ -23,6 +24,8 @@ enum dsi_display_mi_state {
  * struct dsi_display_mi - Xiaomi specific display state
  * @worker:       Worker sending local HBM commands.
  * @lhbm_work:    Applies @lhbm_target to the panel.
+ * @feature_dev:  mi_display/disp_feature device of the stock driver.
+ * @disp_dev:     Its disp-DSI-0 child, with the disp_param node.
  * @lock:         Protects the fields below.
  * @lhbm_target:  Requested local HBM brightness in nits, 0 if off.
  * @allowed:      Panel is on and may receive local HBM commands.
@@ -32,6 +35,9 @@ enum dsi_display_mi_state {
 struct dsi_display_mi {
 	struct kthread_worker *worker;
 	struct kthread_work lhbm_work;
+
+	struct device *feature_dev;
+	struct device *disp_dev;
 
 	struct mutex lock;
 	u32 lhbm_target;
@@ -48,5 +54,7 @@ void dsi_display_mi_set_allowed(struct dsi_display *display, bool allowed);
 
 void dsi_display_mi_notify(struct dsi_display *display,
 		enum dsi_display_mi_state state, u32 value);
+
+int dsi_display_mi_flat_apply(struct dsi_display *display);
 
 #endif /* _DSI_DISPLAY_MI_H_ */
